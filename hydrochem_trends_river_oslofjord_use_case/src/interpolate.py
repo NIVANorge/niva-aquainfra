@@ -196,6 +196,34 @@ def interpolate_station_df(
     return out.reset_index()
 
 
+def _gam_features(dates: pd.Series, discharge: pd.Series) -> np.ndarray:
+    """Columns: log(discharge), decimal year, fraction of the year (0-1)."""
+    dt = pd.DatetimeIndex(dates)
+    season = (dt.dayofyear.to_numpy() - 0.5) / np.where(dt.is_leap_year, 366, 365)
+    return np.column_stack([
+        np.log(discharge.to_numpy(dtype=float)),
+        dt.year.to_numpy() + season,
+        season,
+    ])
+
+
+def _gam_terms(n_q: int, n_trend: int, n_season: int, interaction: bool):
+    """s(log Q) + s(decimal year) + cyclic s(season), optionally log Q x season."""
+    cyclic = {"basis": "cp", "edge_knots": [0.0, 1.0]}
+    terms = (
+        s(0, n_splines=n_q)
+        + s(1, n_splines=n_trend)
+        + s(2, n_splines=n_season, **cyclic)
+    )
+    if interaction:
+        # pyGAM has no ti(); a small te() next to the main effects plays that role.
+        terms += te(
+            s(0, n_splines=min(n_q, 6)),
+            s(2, n_splines=min(n_season, 8), **cyclic),
+        )
+    return terms
+
+
 def compute_gam(
         df: pd.DataFrame,
         var: str,
@@ -205,52 +233,76 @@ def compute_gam(
         n_splines_xy: tuple[int, int] = (10, 20),
         lam_grid: np.ndarray | None = None,
         verbose: bool = True,
-        progress: bool = True
+        progress: bool = True,
+        n_splines_trend: int = 20,
 ) -> pd.DataFrame | None:
-    """Fit a GAM using discharge and day-of-year and predict within the observed time range."""
+    """
+    Fit a GAM to log(concentration) and predict within the observed time range.
+
+    Terms: s(log Q) + s(decimal year) + cyclic s(season). A second model adds a
+    log Q x season interaction (cyclic in season); the one with the lower AICc
+    is used. Predictions are back-transformed with Duan's smearing factor.
+    """
 
     out = df.copy()
     out[date_col] = pd.to_datetime(out[date_col])
-    out["doy"] = out[date_col].dt.dayofyear
 
-    train = out.dropna(subset=[var, discharge_col, "doy"]).copy()
-    if train.empty:
+    usable_q = out[discharge_col] > 0
+    train = out[usable_q & out[var].notna()]
+    y = train[var].to_numpy(dtype=float)
+    if not (y > 0).any():
         if verbose:
             print(f"No training data for {station_name} -> {var}")
         return None
 
-    X = train[[discharge_col, "doy"]].values
-    y = train[var].values
+    # Values <= 0 cannot be log-transformed: use half the smallest positive value.
+    log_y = np.log(np.where(y > 0, y, y[y > 0].min() / 2))
+    X = _gam_features(train[date_col], train[discharge_col])
 
     if lam_grid is None:
         lam_grid = np.logspace(-3, 3, 7)
 
-    model = LinearGAM(te(0, 1, n_splines=list(n_splines_xy), spline_order=[3, 3]) + s(1, basis="cp"))
-    try:
-        if verbose and not progress:
-            print(f"Running slow step 'gridsearch', printing progress disabled.")
-        gam = model.gridsearch(X, y, lam=lam_grid, progress=progress)
-    except Exception as e:
-        if verbose:
-            print(f"GAM failed for {station_name} → {var}: {e}")
+    n_q, n_season = n_splines_xy
+    # About one trend spline per sampled year, so short records stay smooth.
+    n_years = train[date_col].dt.year.nunique()
+    n_trend = max(4, min(int(n_splines_trend), n_years))
+
+    fits = {}
+    for name, interaction in [("additive", False), ("with Q x season", True)]:
+        try:
+            if verbose and not progress:
+                print(f"Running slow step 'gridsearch', printing progress disabled.")
+            model = LinearGAM(_gam_terms(n_q, n_trend, n_season, interaction))
+            fits[name] = model.gridsearch(X, log_y, lam=lam_grid, progress=progress)
+        except Exception as e:
+            if verbose:
+                print(f"GAM ({name}) failed for {station_name} → {var}: {e}")
+
+    if not fits:
         return None
 
+    best_name = min(fits, key=lambda k: fits[k].statistics_["AICc"])
+    gam = fits[best_name]
+    smearing = float(np.mean(np.exp(log_y - gam.predict(X))))
+
     first, last = train[date_col].min(), train[date_col].max()
-    mask = (out[discharge_col].notna() & out["doy"].notna() & (out[date_col] >= first) & (out[date_col] <= last))
-    Xp = out.loc[mask, [discharge_col, "doy"]].values
-    yp = gam.predict(Xp)
-    yp[yp < 0] = 0
+    mask = usable_q & (out[date_col] >= first) & (out[date_col] <= last)
+    Xp = _gam_features(out.loc[mask, date_col], out.loc[mask, discharge_col])
 
     out[f"{var}_annual_gam"] = np.nan
-    out.loc[mask, f"{var}_annual_gam"] = yp
+    out.loc[mask, f"{var}_annual_gam"] = np.exp(gam.predict(Xp)) * smearing
 
     # train fit metrics
-    yhat = gam.predict(X)
-    mae = mean_absolute_error(y, yhat)
-    mse = mean_squared_error(y, yhat)
-    r2 = r2_score(y, yhat)
     if verbose:
-        print(f"GAM {station_name} -> {var}: MAE={mae:.2f}, MSE={mse:.2f}, fit R^2={r2:.3f}")
+        yhat = np.exp(gam.predict(X)) * smearing
+        mae = mean_absolute_error(y, yhat)
+        mse = mean_squared_error(y, yhat)
+        r2 = r2_score(y, yhat)
+        aicc = ", ".join(f"{k}: {m.statistics_['AICc']:.1f}" for k, m in fits.items())
+        print(
+            f"GAM {station_name} -> {var}: {best_name} (AICc {aicc}), "
+            f"MAE={mae:.2f}, MSE={mse:.2f}, fit R^2={r2:.3f}"
+        )
     return out
 
 
@@ -264,6 +316,7 @@ def apply_gam_to_df(
         lam_grid=None,
         verbose: bool = True,
         progress: bool = True,
+        n_splines_trend: int = 20,
 ) -> pd.DataFrame:
     out = df.copy()
     for var in variables:
@@ -277,6 +330,7 @@ def apply_gam_to_df(
                 lam_grid=lam_grid,
                 verbose=verbose,
                 progress=progress,
+                n_splines_trend=n_splines_trend,
             )
             if gdf is not None:
                 out = gdf
@@ -308,26 +362,50 @@ def monthly_to_daily_for_year(monthly_df: pd.DataFrame, year: int) -> pd.DataFra
     return tmp
 
 
-def monthly_medians_to_daily_all_years(station_df: pd.DataFrame, variables: list[str], date_col="date") -> pd.DataFrame:
-    """Compute monthly medians per year and interpolate to daily values."""
+def monthly_medians_to_daily_all_years(
+        station_df: pd.DataFrame,
+        variables: list[str],
+        date_col="date",
+        max_gap: int = 90,
+) -> pd.DataFrame:
+    """
+    Compute monthly medians and interpolate them to daily values.
+
+    The medians are treated as one continuous series, so there is no break at
+    New Year. Days between two medians that are more than max_gap days apart,
+    and days before the first or after the last median, are left empty.
+    """
 
     s = station_df.copy()
     s[date_col] = pd.to_datetime(s[date_col])
-    s = s.set_index(date_col)
-    daily_chunks = []
+    s = s.set_index(date_col).sort_index()
 
-    for year in sorted(s.index.year.unique()):
-        ydf = s[s.index.year == year]
-        monthly = ydf[variables].resample("ME").median()
-        monthly.index = monthly.index.month
-        daily_year = monthly_to_daily_for_year(monthly, year)
-        daily_chunks.append(daily_year)
-
-    if not daily_chunks:
+    if s.empty:
         return pd.DataFrame(index=pd.DatetimeIndex([], name=date_col))
 
-    daily = pd.concat(daily_chunks)
-    daily = daily.rename(columns=lambda c: f"{c}_monthly_interp")
+    monthly = s[variables].resample("MS").median()
+    # each median is placed around the middle of its month
+    monthly.index = monthly.index + pd.offsets.MonthBegin(1) - pd.Timedelta("17D")
+
+    daily_idx = pd.date_range(
+        f"{s.index.min().year}-01-01",
+        f"{s.index.max().year}-12-31",
+    )
+    daily = pd.DataFrame(index=daily_idx)
+
+    for var in variables:
+        medians = monthly[var].dropna()
+        series = medians.reindex(daily_idx).interpolate(
+            method="time", limit_area="inside"
+        )
+
+        # distance between the medians on either side of each day
+        anchors = medians.index.to_series().reindex(daily_idx)
+        spacing = anchors.bfill() - anchors.ffill()
+        series[spacing > pd.Timedelta(days=max_gap)] = np.nan
+
+        daily[f"{var}_monthly_interp"] = series.clip(lower=0)
+
     daily.index.name = date_col
     return daily.reset_index()
 
@@ -451,6 +529,7 @@ def _candidate_predictions_for_var(
         lam_grid=np.array(gam_cfg["lam_grid"]) if gam_cfg.get("lam_grid") else None,
         verbose=False,
         progress=progress,
+        n_splines_trend=int(gam_cfg.get("n_splines_trend", 20)),
     )
     preds["annual_gam"] = _series_from_candidate(
         gam_df,
@@ -472,6 +551,7 @@ def _candidate_predictions_for_var(
         station_df,
         [var],
         date_col="date",
+        max_gap=int(linear_cfg.get("max_gap", 90)),
     )
     preds["monthly_interp"] = _series_from_candidate(
         month_df,
@@ -487,25 +567,26 @@ def _validation_blocks(
         n_repeats: int,
         block_size: int,
 ) -> list[pd.DatetimeIndex]:
+    """
+    Dates to withhold in each validation run.
+
+    The observations (except the first and last) are cut into blocks of
+    block_size neighbouring samples, and the blocks are dealt in turn to
+    n_repeats groups. Each group is withheld once, so every sample is
+    predicted exactly once.
+    """
     obs_dates = pd.DatetimeIndex(obs_dates).sort_values()
     if len(obs_dates) <= 2:
         return []
 
     interior = obs_dates[1:-1]
     block_size = max(1, min(int(block_size), len(interior)))
-    max_start = len(interior) - block_size
+    block_id = np.arange(len(interior)) // block_size
 
-    if max_start <= 0:
-        return [pd.DatetimeIndex(interior)]
+    # At least two groups, otherwise everything would be withheld at once.
+    n_groups = min(max(2, int(n_repeats)), int(block_id[-1]) + 1)
 
-    n_blocks = max(1, min(int(n_repeats), max_start + 1))
-    starts = np.unique(
-        np.linspace(0, max_start, num=n_blocks, dtype=int)
-    )
-    return [
-        pd.DatetimeIndex(interior[start:start + block_size])
-        for start in starts
-    ]
+    return [interior[block_id % n_groups == group] for group in range(n_groups)]
 
 
 def validate_interpolation_methods(
@@ -518,6 +599,7 @@ def validate_interpolation_methods(
         n_repeats: int,
         block_size: int,
         min_observations: int,
+        min_coverage: float = 0.5,
         progress: bool=True,
 ) -> tuple[dict[str, dict[str, float]], pd.DataFrame]:
     tmp = station_df.copy()
@@ -596,10 +678,22 @@ def validate_interpolation_methods(
     total_withheld = len(withheld_dates)
     metrics: dict[str, dict[str, float]] = {}
 
+    # Compare methods on the same withheld dates: those that every method with
+    # enough coverage could predict. Otherwise a method that skips the difficult
+    # dates looks better than one that predicts them.
+    predicted = validation_df.dropna(subset=["observed", "predicted"])
+    counts = predicted.groupby("method")["date"].count()
+    eligible = set(counts[counts / total_withheld >= min_coverage].index)
+    eligible.discard("linear_interp")  # not a candidate, only a gap filler
+    per_date = predicted[predicted["method"].isin(eligible)].groupby("date").size()
+    common_dates = per_date[per_date == len(eligible)].index
+
     for suffix, grp in validation_df.groupby("method"):
         valid = grp.dropna(subset=["observed", "predicted"]).copy()
+        coverage = len(valid) / total_withheld if total_withheld else 0.0
+        if suffix in eligible:
+            valid = valid[valid["date"].isin(common_dates)]
         n = len(valid)
-        coverage = n / total_withheld if total_withheld else 0.0
 
         if n:
             errors = valid["predicted"] - valid["observed"]
@@ -662,6 +756,63 @@ def validate_interpolation_methods(
         }
 
     return metrics, validation_df
+
+
+def validate_gap_filling(
+        station_df: pd.DataFrame,
+        var: str,
+        *,
+        station_name: str,
+        gam_cfg: dict[str, Any],
+        n_folds: int = 5,
+        progress: bool = True,
+) -> dict[str, float]:
+    """
+    R2 of the model methods when whole years are withheld.
+
+    The block validation above withholds a few neighbouring samples, which says
+    little about how a model fills a long gap. Here every n_folds-th year is
+    left out in turn. Returns {method suffix: R2}.
+    """
+    tmp = station_df.copy()
+    tmp["date"] = pd.to_datetime(tmp["date"])
+    obs = tmp.dropna(subset=[var]).groupby("date")[var].mean().sort_index()
+
+    years = np.unique(obs.index.year)
+    n_folds = min(n_folds, len(years))
+    if n_folds < 2:
+        return {}
+
+    predictions: dict[str, list[pd.Series]] = {"annual_gam": [], "monthly_regres": []}
+
+    for fold in range(n_folds):
+        left_out = years[fold::n_folds]
+        dates = obs.index[obs.index.year.isin(left_out)]
+        train_df = tmp.copy()
+        train_df.loc[train_df["date"].dt.year.isin(left_out), var] = np.nan
+
+        gam_df = compute_gam(
+            train_df,
+            var,
+            station_name=station_name,
+            n_splines_xy=tuple(gam_cfg.get("n_splines_xy", [10, 20])),
+            lam_grid=np.array(gam_cfg["lam_grid"]) if gam_cfg.get("lam_grid") else None,
+            verbose=False,
+            progress=progress,
+            n_splines_trend=int(gam_cfg.get("n_splines_trend", 20)),
+        )
+        reg_df = monthwise_loglog_regressions(train_df, [var])
+
+        for suffix, df in [("annual_gam", gam_df), ("monthly_regres", reg_df)]:
+            series = _series_from_candidate(df, f"{var}_{suffix}")
+            predictions[suffix].append(series.reindex(dates))
+
+    scores: dict[str, float] = {}
+    for suffix, parts in predictions.items():
+        pred = pd.concat(parts).dropna()
+        if len(pred) >= 10:
+            scores[suffix] = float(r2_score(obs.loc[pred.index], pred))
+    return scores
 
 
 def plot_validation_qc(
@@ -843,6 +994,7 @@ def interpolate(
     )
 
     extreme_ratio_limit = float(sel_cfg.get("extreme_ratio_limit", 3.0))
+    fallback_min_r2 = float(sel_cfg.get("fallback_min_r2", 0.30))
 
     val_cfg = cfg.get("validation", {})
     validation_enabled = bool(val_cfg.get("enabled", True))
@@ -928,6 +1080,7 @@ def interpolate(
         lam_grid=np.array(gam_cfg["lam_grid"]) if gam_cfg.get("lam_grid") else None,
         verbose=verbose,
         progress=progress,
+        n_splines_trend=int(gam_cfg.get("n_splines_trend", 20)),
     )
 
     # 3) monthwise log–log(Q, var)
@@ -937,7 +1090,8 @@ def interpolate(
 
     # 4) monthly medians -> daily
     df_month_interp = monthly_medians_to_daily_all_years(
-        merged, chem_variables, date_col="date"
+        merged, chem_variables, date_col="date",
+        max_gap=int(linear_cfg.get("max_gap", 90)),
     )
 
     # attach monthly_interp to the station frame so we carry river_name + discharge for consistent joins
@@ -1030,9 +1184,18 @@ def interpolate(
                 n_repeats=validation_n_repeats,
                 block_size=validation_block_size,
                 min_observations=validation_min_observations,
+                min_coverage=validation_min_coverage,
+                progress=progress,
+            )
+            gap_r2 = validate_gap_filling(
+                merged,
+                var,
+                station_name=station_id,
+                gam_cfg=gam_cfg,
                 progress=progress,
             )
         else:
+            gap_r2 = None
             metrics = {}
             validation_df = pd.DataFrame(
                 columns=["method", "date", "observed", "predicted"]
@@ -1064,6 +1227,7 @@ def interpolate(
                     "variable": var,
                     "method": suffix,
                     **score,
+                    "gap_r2": (gap_r2 or {}).get(suffix, np.nan),
                 }
             )
 
@@ -1332,7 +1496,11 @@ def interpolate(
 
                 score = metrics.get(suffix, {})
 
-                r2 = float(score.get("r2", np.nan))
+                r2 = float(
+                    score.get("r2", np.nan)
+                    if gap_r2 is None
+                    else gap_r2.get(suffix, np.nan)
+                )
                 nrmse = float(score.get("nrmse", np.nan))
                 bias = float(score.get("bias", np.nan))
 
@@ -1380,6 +1548,18 @@ def interpolate(
 
                 if candidate_col not in df_obs_range.columns:
                     continue
+
+                # gap_r2 is None only when validation is switched off.
+                if gap_r2 is not None:
+                    skill = gap_r2.get(suffix, np.nan)
+                    if not skill >= fallback_min_r2:
+                        print(
+                            f"{station_id} -> {var}: "
+                            f"{candidate_col} rejected as fallback "
+                            f"— left-out-year R^2 = {skill:.3f} below "
+                            f"{fallback_min_r2:.3f}"
+                        )
+                        continue
 
                 candidate_series = df_obs_range[candidate_col]
 

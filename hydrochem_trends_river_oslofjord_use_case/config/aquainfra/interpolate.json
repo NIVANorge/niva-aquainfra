@@ -165,6 +165,7 @@
         10,
         20
       ],
+      "n_splines_trend": 20,
       "lam_grid": null
     }
   },
@@ -179,7 +180,8 @@
     "min_r2": 0.45,
     "r2_tolerance": 0.05,
     "max_abs_bias_fraction": 0.20,
-    "extreme_ratio_limit": 2.0
+    "extreme_ratio_limit": 2.0,
+    "fallback_min_r2": 0.20
 },
   "output": {
     "time_name": "date",
@@ -229,7 +231,7 @@
     "license": "",
     "keywords": "",
     "keywords_vocabulary": "GCMDSK:GCMD Science Keywords, GCMDLOC:GCMD Locations",
-    "history": "Water chemistry and discharge data harmonized. Observed concentrations are preserved. Missing daily concentrations are estimated using linear interpolation, GAM, monthly discharge regressions, and monthly-median interpolation. Model-based candidate methods are evaluated using blocked holdout validation and accepted based on validation sample size, coverage, R2, and relative bias. Accepted methods are ranked by validation RMSE. Gap-limited linear interpolation is used as the first fallback. Remaining missing values may be filled using GAM or monthly discharge regression, subject to an extreme-value safeguard. Values that cannot be estimated by any available method remain missing."
+    "history": "Water chemistry and discharge data harmonized. Observed concentrations are preserved. Missing daily concentrations are estimated using linear interpolation, a GAM of log concentration (log discharge, long-term trend, cyclic season and, if it lowers AICc, a discharge-season interaction), monthly discharge regressions, and monthly-median interpolation. Candidate model methods are evaluated on the same withheld blocks and accepted based on validation sample size, coverage, R2, and relative bias. Among methods with similar R2 the one with the lowest normalized RMSE is selected. Gap-limited linear interpolation is used as the first fallback. Remaining missing values may be filled using GAM or monthly discharge regression if the method reaches a minimum R2 when whole years are withheld. Values that cannot be estimated by any available method remain missing."
   },
   "export": {
     "engine": "netcdf4",
