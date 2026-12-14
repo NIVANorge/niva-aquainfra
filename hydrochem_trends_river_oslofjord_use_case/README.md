@@ -399,7 +399,8 @@ This is how to build a Docker image:
 cd hydrochem_trends_river_oslofjord_use_case
 
 today=$(date '+%Y%m%d')
-docker build . -t niva-hydrochem:${today}
+githash=$(git rev-parse --short HEAD)
+docker build . -t niva-hydrochem:${today}-${githash}
 ```
 
 Then, to run the **interpolation**:
